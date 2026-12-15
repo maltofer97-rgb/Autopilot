@@ -1,0 +1,175 @@
+name: Autopilot real media trial
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/autopilot-real-media.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: isolated-autopilot-real-media
+  cancel-in-progress: false
+jobs:
+  trial:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      UPSTREAM_SHA: '942063a81e0bbf661dc3f3aacab43e4faeef0b89'
+      TEST_WHISPER: 'true'
+      MEDIA_URL: https://upload.wikimedia.org/wikipedia/commons/0/06/Sintel_trailer-1080p.ogv
+    steps:
+      - name: Fetch upstream into temporary workspace (no credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          mkdir -p "$lab"/{upstream,build,work}
+          git -C "$lab/upstream" init -q
+          GIT_TERMINAL_PROMPT=0 git -C "$lab/upstream" -c credential.helper= fetch --depth=1 https://github.com/isaacaudet/autopilot.git "$UPSTREAM_SHA"
+          git -C "$lab/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$lab/upstream" rev-parse HEAD)" = "$UPSTREAM_SHA"
+          test ! -f "$lab/upstream/.env"
+          echo "Upstream verified: $UPSTREAM_SHA"
+      - name: Install Python dependencies in disposable container
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          cp "$lab/upstream/requirements.txt" "$lab/build/requirements.txt"
+          cat > "$lab/build/Dockerfile" <<'DOCKER'
+          FROM python:3.11-slim-bookworm
+          ARG TEST_WHISPER=false
+          ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 HF_HUB_DISABLE_TELEMETRY=1
+          RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng libgl1 libglib2.0-0 fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+          COPY requirements.txt /tmp/requirements.txt
+          RUN pip install --no-cache-dir -r /tmp/requirements.txt && pip check
+          RUN pip install --no-cache-dir httpx python-multipart && pip check
+          RUN if [ "$TEST_WHISPER" = true ]; then python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-tiny.en', local_dir='/opt/asr-model')"; fi
+          DOCKER
+          docker build --build-arg TEST_WHISPER="$TEST_WHISPER" -t autopilot-smoke-python "$lab/build"
+      - name: Acquire CC BY source and free local LLM (no accounts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          mkdir -p "$lab/work/export" "$lab/models"
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 65000000 \
+            --user-agent 'Autopilot-Lab research trial/1.0 (github.com/maltofer97-rgb/Autopilot)' \
+            "$MEDIA_URL" -o "$lab/work/source.ogv"
+          sha256sum "$lab/work/source.ogv"
+          docker pull ollama/ollama:latest
+          docker image inspect ollama/ollama:latest --format '{{json .RepoDigests}}'
+          docker run -d --name autopilot-llm-fetch --cap-drop ALL --security-opt no-new-privileges -v "$lab/models:/root/.ollama" ollama/ollama:latest
+          for i in $(seq 1 30); do if docker exec autopilot-llm-fetch ollama list >/dev/null 2>&1; then break; fi; sleep 2; done
+          docker exec autopilot-llm-fetch ollama pull gemma3:1b
+          docker exec autopilot-llm-fetch ollama list
+          docker rm -f autopilot-llm-fetch
+          docker run -d --name autopilot-llm-offline --network none --cap-drop ALL --security-opt no-new-privileges --cpus 2 --memory 3g -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_KEEP_ALIVE=10m -v "$lab/models:/root/.ollama" ollama/ollama:latest
+          for i in $(seq 1 30); do if docker exec autopilot-llm-offline ollama list >/dev/null 2>&1; then break; fi; sleep 2; done
+          docker exec autopilot-llm-offline ollama run gemma3:1b 'Say READY only.'
+      - name: Prepare real media trial
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          cat > "$lab/work/trial.py" <<'PY'
+          import hashlib, json, os, shutil, subprocess, time
+          from pathlib import Path
+          from clipper.config import load_config
+          from clipper.db import save_clip, get_clip
+          from clipper.process.score import score_clip
+          from clipper.process.subtitles import transcribe
+          from clipper.process.analyze import analyze_clip
+          from clipper.process.format import format_for_shorts
+          from clipper.process.burn import burn_subtitles
+          from clipper.process.titles import generate_title, generate_hook_text
+          root = Path('/work')
+          export = root / 'export'
+          cfg = load_config()
+          cfg['_queue_dir'] = root/'queue'
+          cfg['_output_dir'] = root/'output'
+          cfg['_queue_dir'].mkdir(exist_ok=True)
+          cfg['_output_dir'].mkdir(exist_ok=True)
+          cfg['autopilot']['auto_upload'] = False
+          cfg['channels'] = {}
+          cfg['shorts']['layout'] = 'blur'
+          cfg['shorts']['subscribe_cta'] = False
+          cfg['subtitles']['whisper_model'] = '/opt/asr-model'
+          cfg['_current_is_shorts'] = True
+          attribution = 'Sintel trailer — © Blender Foundation / Durian Open Movie project (www.sintel.org). CC BY 3.0 https://creativecommons.org/licenses/by/3.0/ . Source: https://commons.wikimedia.org/wiki/File:Sintel_trailer-1080p.ogv . Modified: transcoding, vertical layout, speech captions and hook overlay for a technical trial; no endorsement.'
+          (export/'ATTRIBUTION.txt').write_text(attribution+'\n')
+          report = {'source': attribution, 'source_sha256': hashlib.sha256((root/'source.ogv').read_bytes()).hexdigest(), 'upstream_sha': os.environ['UPSTREAM_SHA'], 'local_model':'gemma3:1b', 'scope':'real licensed non-game clip; no Twitch API, no social accounts or publishing', 'stages': {}}
+          def checkpoint(name, value):
+              report['stages'][name] = value
+              (export/'report.json').write_text(json.dumps(report,indent=2,ensure_ascii=False))
+              print(name, json.dumps(value,ensure_ascii=False), flush=True)
+          def probe(path):
+              return json.loads(subprocess.check_output(['ffprobe','-v','error','-show_format','-show_streams','-of','json',str(path)],timeout=30))
+          def timed(name, fn):
+              start=time.monotonic()
+              result=fn()
+              checkpoint(name, {'seconds':round(time.monotonic()-start,3)})
+              return result
+          original=root/'source.ogv'
+          src=root/'output'/'sintel.mp4'
+          subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(original),'-c:v','libx264','-preset','veryfast','-crf','20','-pix_fmt','yuv420p','-c:a','aac',str(src)],check=True,timeout=240)
+          info=probe(src)
+          clip={'id':'sintel-real-trial','url':os.environ['MEDIA_URL'],'title':'Sintel trailer (licensed film excerpt)','streamer':'Blender Foundation','game':'Non-game film test','duration':float(info['format']['duration']),'view_count':0,'_shorts_layout':'blur','force_shorts':True}
+          save_clip(cfg,clip,status='approved')
+          checkpoint('source',{'duration_seconds':clip['duration'],'bytes':src.stat().st_size})
+          score=timed('score',lambda:score_clip(clip,downloaded_path=str(src)))
+          assert 0<=score<=100
+          checkpoint('score_value',score)
+          ass, words, censor=timed('whisper',lambda:transcribe(src,cfg,clip=clip,verbose=True))
+          assert ass and words and Path(ass).is_file(), 'No usable speech recognized in real input'
+          transcript=' '.join(x['word'] for x in words)
+          checkpoint('transcript',{'words':len(words),'text':transcript})
+          # Real local inference, no mock, no API key. Model sees text only.
+          analysis=timed('ollama',lambda:analyze_clip(clip,transcript,verbose=True))
+          checkpoint('analysis',analysis)
+          clip['_analysis']=analysis or {}
+          clip['_analysis'].setdefault('title_variants',[generate_title(clip)])
+          hook=generate_hook_text(clip)
+          vertical=timed('vertical_format',lambda:format_for_shorts(src,cfg,clip=clip,verbose=True))
+          final=timed('burn',lambda:burn_subtitles(vertical,Path(ass),cfg,clip=clip,is_shorts=True,hook_text=hook,verbose=True,output_name='sintel_demo',censor_ranges=censor,skip_subscribe_cta=True,encoder_preset='veryfast'))
+          assert Path(final).resolve()!=Path(vertical).resolve(), 'No separate captioned output'
+          metadata=probe(final)
+          v=next(s for s in metadata['streams'] if s['codec_type']=='video')
+          a=next(s for s in metadata['streams'] if s['codec_type']=='audio')
+          assert (v['width'],v['height'],v['codec_name'])==(1080,1920,'h264') and a['codec_name']=='aac'
+          assert abs(float(metadata['format']['duration'])-clip['duration'])<1.5
+          clip.update({'processed_path':str(final),'is_shorts':True})
+          save_clip(cfg,clip,status='output')
+          assert get_clip(cfg,clip['id'])['processed_path']==str(final)
+          checkpoint('output',{'width':v['width'],'height':v['height'],'video_codec':v['codec_name'],'audio_codec':a['codec_name'],'duration_seconds':float(metadata['format']['duration']),'bytes':Path(final).stat().st_size,'hook':hook})
+          assert Path(final).stat().st_size<=64*1024*1024, 'Artifact size cap exceeded'
+          shutil.copyfile(final,export/'sintel_vertical.mp4')
+          shutil.copyfile(ass,export/'captions.ass')
+          assert analysis is not None, 'Local LLM did not return valid analysis; media output retained for inspection'
+          print('REAL_MEDIA_TRIAL_PASS',flush=True)
+          PY
+      - name: Process actual video with offline network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          docker run --rm --network container:autopilot-llm-offline --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 5g --cpus 2 --user "$(id -u):$(id -g)" -e PYTHONPATH=/src -e HF_HUB_OFFLINE=1 -e HOME=/work -e CLIPPER_OLLAMA_MODEL=gemma3:1b -e MEDIA_URL="$MEDIA_URL" -e UPSTREAM_SHA="$UPSTREAM_SHA" -v "$lab/upstream:/src:ro" -v "$lab/work:/work" -w /src autopilot-smoke-python python /work/trial.py
+      - name: Save result and attribution (one day retention)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: real-media-trial
+          path: |
+            ${{ runner.temp }}/autopilot-lab/work/export/ATTRIBUTION.txt
+            ${{ runner.temp }}/autopilot-lab/work/export/report.json
+            ${{ runner.temp }}/autopilot-lab/work/export/sintel_vertical.mp4
+            ${{ runner.temp }}/autopilot-lab/work/export/captions.ass
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f autopilot-llm-offline autopilot-llm-fetch >/dev/null 2>&1 || true
+          docker image rm autopilot-smoke-python >/dev/null 2>&1 || true
