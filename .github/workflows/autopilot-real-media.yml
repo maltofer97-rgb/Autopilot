@@ -87,7 +87,7 @@ jobs:
           set -euo pipefail
           lab="$RUNNER_TEMP/autopilot-lab"
           cat > "$lab/work/trial.py" <<'PY'
-          import hashlib, json, os, shutil, subprocess, time
+          import hashlib, json, os, shutil, subprocess, time, resource, traceback
           from pathlib import Path
           from clipper.config import load_config
           from clipper.db import save_clip, get_clip
@@ -119,14 +119,44 @@ jobs:
               print(name, json.dumps(value,ensure_ascii=False), flush=True)
           def probe(path):
               return json.loads(subprocess.check_output(['ffprobe','-v','error','-show_format','-show_streams','-of','json',str(path)],timeout=30))
+          # Bound FFmpeg calls made by upstream code; keep its filters and codec choices.
+          original_run = subprocess.run
+          def bounded_run(*args, **kwargs):
+              cmd = args[0] if args else kwargs.get('args')
+              if isinstance(cmd, (list, tuple)) and cmd and Path(str(cmd[0])).name.startswith('ffmpeg'):
+                  cmd = list(cmd)
+                  kwargs.setdefault('timeout', 300)
+                  if '-c:v' in cmd:
+                      cmd[1:1] = ['-nostdin','-filter_threads','2','-filter_complex_threads','2']
+                      cmd[-1:-1] = ['-threads','2']
+                  if args:
+                      args = (cmd, *args[1:])
+                  else:
+                      kwargs['args'] = cmd
+                  print('FFMPEG_START', str(cmd[-1]), flush=True)
+                  try:
+                      result = original_run(*args, **kwargs)
+                  except subprocess.TimeoutExpired as e:
+                      print('FFMPEG_TIMEOUT', str(cmd[-1]), str(e.stderr or '')[-1500:], flush=True)
+                      raise
+                  print('FFMPEG_END', str(cmd[-1]), result.returncode, flush=True)
+                  return result
+              return original_run(*args, **kwargs)
+          subprocess.run = bounded_run
           def timed(name, fn):
               start=time.monotonic()
-              result=fn()
-              checkpoint(name, {'seconds':round(time.monotonic()-start,3)})
+              checkpoint(name, {'status':'running'})
+              try:
+                  result=fn()
+              except Exception as e:
+                  checkpoint(name, {'status':'failed','seconds':round(time.monotonic()-start,3),'error':str(e)[-2000:]})
+                  traceback.print_exc()
+                  raise
+              checkpoint(name, {'status':'complete','seconds':round(time.monotonic()-start,3),'peak_python_rss_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'peak_child_rss_kib':resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss})
               return result
           original=root/'source.ogv'
           src=root/'output'/'sintel.mp4'
-          subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(original),'-c:v','libx264','-preset','veryfast','-crf','20','-pix_fmt','yuv420p','-c:a','aac',str(src)],check=True,timeout=240)
+          timed('source_transcode',lambda:subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(original),'-c:v','libx264','-preset','veryfast','-crf','20','-pix_fmt','yuv420p','-c:a','aac',str(src)],check=True,timeout=240))
           info=probe(src)
           clip={'id':'sintel-real-trial','url':os.environ['MEDIA_URL'],'title':'Sintel trailer (licensed film excerpt)','streamer':'Blender Foundation','game':'Non-game film test','duration':float(info['format']['duration']),'view_count':0,'_shorts_layout':'blur','force_shorts':True}
           save_clip(cfg,clip,status='approved')
@@ -136,6 +166,7 @@ jobs:
           checkpoint('score_value',score)
           ass, words, censor=timed('whisper',lambda:transcribe(src,cfg,clip=clip,verbose=True))
           assert ass and words and Path(ass).is_file(), 'No usable speech recognized in real input'
+          shutil.copyfile(ass,export/'captions.ass')
           transcript=' '.join(x['word'] for x in words)
           checkpoint('transcript',{'words':len(words),'text':transcript})
           # Real local inference, no mock, no API key. Model sees text only.
@@ -163,11 +194,12 @@ jobs:
           print('REAL_MEDIA_TRIAL_PASS',flush=True)
           PY
       - name: Process actual video with offline network namespace
+        timeout-minutes: 14
         shell: bash
         run: |
           set -euo pipefail
           lab="$RUNNER_TEMP/autopilot-lab"
-          docker run --rm --network container:autopilot-llm-offline --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 5g --cpus 2 --user "$(id -u):$(id -g)" -e PYTHONPATH=/src -e HF_HUB_OFFLINE=1 -e HOME=/work -e CLIPPER_OLLAMA_MODEL=gemma3:1b -e MEDIA_URL="$MEDIA_URL" -e UPSTREAM_SHA="$UPSTREAM_SHA" -v "$lab/upstream:/src:ro" -v "$lab/work:/work" -w /src autopilot-smoke-python python /work/trial.py
+          docker run --rm --network container:autopilot-llm-offline --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 5g --cpus 2 --user "$(id -u):$(id -g)" -e PYTHONUNBUFFERED=1 -e OMP_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e PYTHONPATH=/src -e HF_HUB_OFFLINE=1 -e HOME=/work -e CLIPPER_OLLAMA_MODEL=gemma3:1b -e MEDIA_URL="$MEDIA_URL" -e UPSTREAM_SHA="$UPSTREAM_SHA" -v "$lab/upstream:/src:ro" -v "$lab/work:/work" -w /src autopilot-smoke-python python -u /work/trial.py
       - name: Save result and attribution (one day retention)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
