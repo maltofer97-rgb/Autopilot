@@ -52,11 +52,25 @@ jobs:
           DOCKER
           docker build --build-arg TEST_WHISPER="$TEST_WHISPER" -t autopilot-smoke-python "$lab/build"
       - name: Build React frontend in isolated containers
+        id: frontend
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
           lab="$RUNNER_TEMP/autopilot-lab"
           docker run --rm --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_cache=/tmp/npm-cache -v "$lab/upstream/web:/app" -w /app node:22-bookworm-slim npm ci --no-audit --no-fund
+          # Temporary compatibility patch for upstream TS2322; never committed upstream.
+          python3 - "$lab/upstream/web/src/pages/AnalyticsPage.tsx" <<'PY'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          old = 'formatter={(v: number) => fmtK(v)}'
+          new = 'formatter={(v: number | undefined) => v === undefined ? "—" : fmtK(v)}'
+          assert s.count(old) == 3, 'Unexpected upstream formatter count'
+          p.write_text(s.replace(old, new))
+          print('Temporary fix: 3 formatter signatures accept undefined')
+          PY
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_cache=/tmp/npm-cache -v "$lab/upstream/web:/app" -w /app node:22-bookworm-slim npm run build
           test -f "$lab/upstream/web/dist/index.html"
       - name: Prepare offline integration tests
@@ -162,7 +176,12 @@ jobs:
         run: |
           set -euo pipefail
           lab="$RUNNER_TEMP/autopilot-lab"
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 6g --cpus 2 -e TEST_WHISPER="$TEST_WHISPER" -e HF_HUB_OFFLINE=1 -e PYTHONPATH=/src -e HOME=/work -v "$lab/upstream:/src:ro" -v "$lab/work:/work" -w /src autopilot-smoke-python python /work/smoke.py 2>&1 | tee "$lab/work/smoke.log"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 6g --cpus 2 --user "$(id -u):$(id -g)" -e TEST_WHISPER="$TEST_WHISPER" -e HF_HUB_OFFLINE=1 -e PYTHONPATH=/src -e HOME=/work -v "$lab/upstream:/src:ro" -v "$lab/work:/work" -w /src autopilot-smoke-python python /work/smoke.py 2>&1 | tee "$lab/work/smoke.log"
+      - name: Require frontend success
+        if: always()
+        env:
+          FRONTEND_OUTCOME: ${{ steps.frontend.outcome }}
+        run: test "$FRONTEND_OUTCOME" = success
       - name: Summary and cleanup
         if: always()
         shell: bash
