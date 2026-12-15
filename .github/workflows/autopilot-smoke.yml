@@ -1,0 +1,176 @@
+name: Twitch Autopilot isolated smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/autopilot-smoke.yml']
+  workflow_dispatch:
+    inputs:
+      whisper:
+        description: 'Download free public tiny.en model and test real CPU ASR'
+        type: boolean
+        default: true
+permissions: {}
+concurrency:
+  group: isolated-autopilot-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      UPSTREAM_SHA: '942063a81e0bbf661dc3f3aacab43e4faeef0b89'
+      TEST_WHISPER: '${{ github.event_name == 'push' || inputs.whisper }}'
+    steps:
+      - name: Fetch upstream into temporary workspace (no credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          mkdir -p "$lab"/{upstream,build,work}
+          git -C "$lab/upstream" init -q
+          GIT_TERMINAL_PROMPT=0 git -C "$lab/upstream" -c credential.helper= fetch --depth=1 https://github.com/isaacaudet/autopilot.git "$UPSTREAM_SHA"
+          git -C "$lab/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$lab/upstream" rev-parse HEAD)" = "$UPSTREAM_SHA"
+          test ! -f "$lab/upstream/.env"
+          echo "Upstream verified: $UPSTREAM_SHA"
+      - name: Install Python dependencies in disposable container
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          cp "$lab/upstream/requirements.txt" "$lab/build/requirements.txt"
+          cat > "$lab/build/Dockerfile" <<'DOCKER'
+          FROM python:3.11-slim-bookworm
+          ARG TEST_WHISPER=false
+          ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 HF_HUB_DISABLE_TELEMETRY=1
+          RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg espeak-ng libgl1 libglib2.0-0 fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+          COPY requirements.txt /tmp/requirements.txt
+          RUN pip install --no-cache-dir -r /tmp/requirements.txt && pip check
+          RUN pip install --no-cache-dir httpx python-multipart && pip check
+          RUN if [ "$TEST_WHISPER" = true ]; then python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-tiny.en', local_dir='/opt/asr-model')"; fi
+          DOCKER
+          docker build --build-arg TEST_WHISPER="$TEST_WHISPER" -t autopilot-smoke-python "$lab/build"
+      - name: Build React frontend in isolated containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges -v "$lab/upstream/web:/app" -w /app node:22-bookworm-slim npm ci --no-audit --no-fund
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -v "$lab/upstream/web:/app" -w /app node:22-bookworm-slim npm run build
+          test -f "$lab/upstream/web/dist/index.html"
+      - name: Prepare offline integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          cat > "$lab/work/smoke.py" <<'PY'
+          import copy, importlib, json, os, subprocess, time, unittest
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from unittest.mock import patch, Mock
+          from clipper.config import load_config
+          ROOT = Path('/work')
+          CFG = load_config()
+          CFG['_queue_dir'] = ROOT / 'queue'
+          CFG['_output_dir'] = ROOT / 'output'
+          CFG['autopilot']['auto_upload'] = False
+          CFG['autopilot']['privacy'] = 'private'
+          CFG['upload']['default_privacy'] = 'private'
+          CFG['channels'] = {'test': {'platform': 'youtube', 'default_privacy': 'private'}}
+          CFG['shorts']['layout'] = 'blur'
+          CFG['subtitles']['whisper_model'] = '/opt/asr-model'
+          for key in ('_queue_dir', '_output_dir'):
+              CFG[key].mkdir(exist_ok=True)
+          def run(*cmd):
+              subprocess.run(cmd, check=True, timeout=120)
+          def probe(path):
+              return json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(path)], timeout=20))['streams']
+          class Smoke(unittest.TestCase):
+              @classmethod
+              def setUpClass(cls):
+                  cls.source = ROOT / 'synthetic.mp4'
+                  run('espeak-ng','-s','135','-w',str(ROOT/'speech.wav'),'This is an isolated video test. The player wins the game and celebrates the victory.')
+                  run('ffmpeg','-hide_banner','-loglevel','error','-y','-f','lavfi','-i','testsrc2=size=640x360:rate=30','-i',str(ROOT/'speech.wav'),'-t','8','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(cls.source))
+              def test_01_imports(self):
+                  for module in ['clipper.cli','clipper.api','clipper.workflow','clipper.process.detect_facecam','clipper.upload.youtube','clipper.upload.tiktok','clipper.upload.instagram','clipper.upload.facebook']:
+                      importlib.import_module(module)
+              def test_02_twitch_mock_pagination(self):
+                  from clipper.fetch.twitch import _fetch_clips
+                  a, b = Mock(), Mock()
+                  a.json.return_value = {'data':[{'id':'one'}], 'pagination':{'cursor':'next'}}
+                  b.json.return_value = {'data':[{'id':'two'}], 'pagination':{}}
+                  with patch('clipper.fetch.twitch.requests.get',side_effect=[a,b]) as request:
+                      found = _fetch_clips({},game_id='test-game',first=2)
+                  self.assertEqual([x['id'] for x in found],['one','two'])
+                  self.assertEqual(request.call_count,2)
+              def test_03_score_and_history(self):
+                  from clipper.process.score import score_clip
+                  from clipper.db import mark_clips_seen,is_clip_seen,get_db
+                  clip={'id':'synthetic','duration':25,'view_count':900,'title':'Amazing clutch','created_at':datetime.now(timezone.utc).isoformat(),'streamer':'test','game':'test'}
+                  s=score_clip(clip)
+                  self.assertTrue(0 <= s <= 100)
+                  self.assertAlmostEqual(s,score_clip(clip),delta=0.1)
+                  mark_clips_seen(CFG,['synthetic','synthetic'])
+                  self.assertTrue(is_clip_seen(CFG,'synthetic'))
+                  self.assertEqual(get_db(CFG).execute("SELECT count(*) FROM history WHERE clip_id='synthetic'").fetchone()[0],1)
+              def test_04_llm_mock_fallback(self):
+                  from clipper.process.analyze import analyze_clip
+                  with patch('clipper.process.analyze._call_gemini',return_value=None), patch('clipper.process.analyze._call_ollama',return_value='{"entertainment_score":8,"category":"clutch"}') as local:
+                      result=analyze_clip({'title':'Test'},'Player wins.')
+                  self.assertEqual(result['entertainment_score'],8)
+                  local.assert_called_once()
+              def test_05_vertical_render(self):
+                  from clipper.process.format import format_for_shorts
+                  start=time.monotonic()
+                  result=format_for_shorts(self.source,copy.deepcopy(CFG))
+                  streams=probe(result)
+                  v=next(x for x in streams if x['codec_type']=='video')
+                  a=next(x for x in streams if x['codec_type']=='audio')
+                  self.assertEqual((v['width'],v['height'],v['codec_name']),(1080,1920,'h264'))
+                  self.assertEqual(a['codec_name'],'aac')
+                  print(f'RENDER seconds={time.monotonic()-start:.3f} bytes={Path(result).stat().st_size}',flush=True)
+              def test_06_whisper_real(self):
+                  if os.environ.get('TEST_WHISPER')!='true': self.skipTest('Whisper explicitly disabled')
+                  from clipper.process.subtitles import transcribe
+                  start=time.monotonic()
+                  ass, words, _ = transcribe(self.source,copy.deepcopy(CFG))
+                  self.assertTrue(ass and Path(ass).is_file() and words,'ASR returned no usable speech')
+                  self.assertIn('Dialogue:',Path(ass).read_text())
+                  print(f'ASR seconds={time.monotonic()-start:.3f} words={len(words)}',flush=True)
+                  output=ROOT/'captioned.mp4'
+                  run('ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(self.source),'-vf',f'ass={ass}','-c:v','libx264','-c:a','aac',str(output))
+                  self.assertGreater(output.stat().st_size,0)
+              def test_07_api(self):
+                  from fastapi.testclient import TestClient
+                  from clipper.api import create_app
+                  with TestClient(create_app(copy.deepcopy(CFG))) as client:
+                      self.assertEqual(client.get('/api/config').status_code,200)
+                      self.assertEqual(client.get('/openapi.json').status_code,200)
+              def test_08_upload_dispatch_mock(self):
+                  from clipper.upload.dispatcher import upload_clip
+                  video=ROOT/'synthetic_shorts.mp4'
+                  self.assertTrue(video.is_file(),'Render prerequisite did not pass')
+                  clip={'id':'synthetic','processed_path':str(video)}
+                  with patch('clipper.upload.youtube.upload_clip',return_value='mock-video-id') as mocked:
+                      self.assertEqual(upload_clip(clip,CFG,privacy='private',channel='test'),'mock-video-id')
+                  mocked.assert_called_once()
+          if __name__=='__main__': unittest.main(verbosity=2)
+          PY
+      - name: Execute offline smoke tests (no network or social credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/autopilot-lab"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 6g --cpus 2 -e TEST_WHISPER="$TEST_WHISPER" -e HF_HUB_OFFLINE=1 -e PYTHONPATH=/src -e HOME=/work -v "$lab/upstream:/src:ro" -v "$lab/work:/work" -w /src autopilot-smoke-python python /work/smoke.py 2>&1 | tee "$lab/work/smoke.log"
+      - name: Summary and cleanup
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '## Isolated Autopilot smoke'
+            echo "Upstream: $UPSTREAM_SHA"
+            echo 'No credentials, uploads or paid runners. Mocked Twitch/LLM/upload; actual local FFmpeg and optional ASR.'
+            echo 'Results are in job logs; missing test output is not PASS.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker image rm autopilot-smoke-python >/dev/null 2>&1 || true
