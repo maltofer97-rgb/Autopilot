@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 30
     env:
       UPSTREAM_SHA: '942063a81e0bbf661dc3f3aacab43e4faeef0b89'
-      TEST_WHISPER: '${{ github.event_name == 'push' || inputs.whisper }}'
+      TEST_WHISPER: ${{ github.event_name == 'push' || inputs.whisper }}
     steps:
       - name: Fetch upstream into temporary workspace (no credentials)
         shell: bash
